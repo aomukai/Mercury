@@ -112,6 +112,18 @@ class CoreDirectoryTests(unittest.TestCase):
         self.directory = CoreDirectory(
             registry=self.registry, personal=self.personal, worker=self.worker, store=self.store)
 
+    def test_codex_chat_requires_host_support_and_available_runtime(self):
+        self.registry.cards.append(card("native", "Codex Native", endpoint=None, model=None,
+                                        cli="codex", provider="configured"))
+        self.assertIn("Codex Native", self.directory.summary()["scopes"]["conversation"]["excluded"][-1]["name"])
+        self.personal.optional_version = lambda: {"capabilities": {"capabilityVersion": 1, "chat": {"codex": 1}}}
+        self.directory._contracts = None
+        self.directory.select("conversation", "native")
+        self.assertEqual(self.directory.resolve_selected("conversation")["id"], "native")
+        self.personal.runtimes[0]["available"] = False
+        with self.assertRaisesRegex(ControlRoomError, "unavailable"):
+            self.directory.resolve_selected("conversation")
+
     def test_conversation_and_local_cards_come_from_the_registry_host(self):
         summary = self.directory.summary()
         self.assertTrue(summary["registry_available"])

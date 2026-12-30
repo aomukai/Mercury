@@ -96,6 +96,8 @@ def classify(*, answer: str = "", status: int = 0,
             return TurnOutcome(PROVIDER_FAILED,
                                f"The model provider failed. {error_text} Nothing was confirmed saved.",
                                detail)
+        if status == 413:
+            return TurnOutcome(REJECTED, error_text or "Please send smaller attachments.", detail)
         if status == 400:
             return TurnOutcome(REJECTED, f"I can't run this chat turn: {error_text}",
                                detail)

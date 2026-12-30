@@ -208,3 +208,36 @@ def test_download_attachment_writes_under_the_cap(tmp_path):
     assert (saved.name, saved.mime, saved.size) == ("greeting.txt", "text/plain", 5)
     with pytest.raises(OSError):
         download_attachment(url, tmp_path, filename="big.txt", max_bytes=2)
+
+
+def test_download_attachment_sends_a_real_user_agent(tmp_path):
+    class _Response:
+        headers = {"Content-Type": "image/png"}
+
+        def __init__(self):
+            self._body = [b"png"]
+
+        def read(self, _size=-1):
+            return self._body.pop() if self._body else b""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    seen = []
+
+    def fake_urlopen(request, timeout=None):
+        seen.append(request)
+        return _Response()
+
+    # Discord's CDN answers urllib's own "Python-urllib/x.y" with HTTP 403, which is
+    # how every image attachment used to be dropped before reaching the model.
+    with patch("urllib.request.urlopen", fake_urlopen):
+        download_attachment("https://cdn.example/a.png", tmp_path, filename="a.png")
+        download_attachment("https://cdn.example/b.png", tmp_path, filename="b.png",
+                            headers={"user-agent": "Other/9"})
+
+    assert dict(seen[0].header_items())["User-agent"] == "Mercury/0.1"
+    assert dict(seen[1].header_items())["User-agent"] == "Other/9"

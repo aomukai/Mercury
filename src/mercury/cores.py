@@ -348,6 +348,16 @@ class CoreDirectory:
                                f"effort.policy, and {why}")
         if scope == "conversation":
             provider = card.get("provider")
+            if (provider == "configured" and card.get("cli") == "codex"
+                    and card.get("runtimeId") == "codex"):
+                payload, error = self._host_contracts()
+                if not advertises(payload, "chat.codex"):
+                    return False, error or "The personal host does not support Codex Native chat."
+                if runtimes is None:
+                    runtimes = self.personal_runtimes()
+                if not any(r.get("id") == "codex" and r.get("available") for r in runtimes):
+                    return False, "Codex is unavailable on the personal host."
+                return True, None
             if provider != "openai-compatible":
                 return False, f"provider {provider or 'unknown'} is not an OpenAI-compatible chat card"
             if not (card.get("endpoint") and card.get("model")):

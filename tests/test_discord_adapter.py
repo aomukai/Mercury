@@ -122,10 +122,12 @@ class FakeTyping:
         self.channel = channel
 
     async def __aenter__(self) -> "FakeTyping":
+        self.channel.typing_active = True
         self.channel.typing_shown += 1
         return self
 
     async def __aexit__(self, *_exc) -> bool:
+        self.channel.typing_active = False
         return False
 
 
@@ -414,12 +416,25 @@ class ConnectTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await adapter.connect())
         self.assertFalse(adapter.connected)
 
+        self.assertFalse(adapter.retryable_failure)
+
+    async def test_dns_failure_releases_ready_waiter(self):
+        import socket
+        stub = self.use_stub(build_stub_discord())
+        adapter = DiscordAdapter(token="tok")
+        with patch.object(stub.Client, "start", side_effect=socket.gaierror("DNS")):
+            self.assertFalse(await adapter.connect())
+        self.assertTrue(adapter.retryable_failure)
+        self.assertTrue(stub._instances[0].closed)
+        self.assertFalse(any(t.get_name() == "discord:ready" for t in asyncio.all_tasks()))
+
     async def test_connect_timeout_fails_fast(self):
         self.use_stub(build_stub_discord(reach_ready=False))
         adapter = DiscordAdapter(Platform.DISCORD, token="tok", allowed_users=["*"],
                                  connect_timeout=0.05)
         self.assertFalse(await adapter.connect())
         self.assertFalse(adapter.connected)
+        self.assertTrue(adapter.retryable_failure)
 
 
 # ---------------------------------------------------------------------------
@@ -535,6 +550,30 @@ class EditDeleteTypingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_delete_missing_message_is_false(self):
         self.assertFalse(await self.adapter.delete_message("100", "404"))
+
+    async def test_turn_typing_lifetime(self):
+        event = SimpleNamespace(source=SimpleNamespace(chat_id="99", thread_id="100"))
+        for cancel in (False, True):
+            gate = asyncio.Event()
+
+            async def deliver(event):
+                await gate.wait()
+                return "answer"
+
+            with patch("mercury.transport.base.BaseAdapter._deliver", deliver_mock := AsyncMock(side_effect=deliver)):
+                turn = asyncio.create_task(self.adapter._deliver(event))
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                self.assertTrue(self.channel.typing_active)
+                if cancel:
+                    turn.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await turn
+                else:
+                    gate.set()
+                    self.assertEqual(await turn, "answer")
+                self.assertFalse(self.channel.typing_active)
+                deliver_mock.assert_awaited_once_with(event)
 
     async def test_typing_indicator(self):
         await self.adapter.send_typing("100")

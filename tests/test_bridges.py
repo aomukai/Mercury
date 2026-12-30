@@ -317,3 +317,58 @@ def test_restricted_discord_rechecks_persisted_origins(monkeypatch):
     assert delivery("7", None) is None
     monkeypatch.setenv("DISCORD_HOME_CHANNEL", "7")
     assert delivery("7", None) is adapter
+
+
+def test_discord_backoff_recovers_once(tmp_path, monkeypatch):
+    delays = []
+
+    async def connect(self):
+        self.retryable_failure = len(delays) < 8
+        self._connected = not self.retryable_failure
+        return self._connected
+
+    async def wait(delay):
+        delays.append(delay)
+
+    async def run():
+        host = MercuryHost()
+        manager = bridges.Bridges(host, tmp_path)
+        manager.entries["discord"] = SETTINGS
+        with patch("mercury.bridges.asyncio.sleep", side_effect=wait):
+            await manager.apply("discord")
+            assert "Retrying" in manager.errors["discord"]
+            for _ in range(8):
+                if manager._discord_retry is None:
+                    break
+                await manager._discord_retry
+        assert delays == [5, 10, 20, 40, 80, 160, 300, 300]
+        assert manager._discord_retry is None
+        assert manager.summary()["bridges"]["discord"]["connected"]
+        assert not manager.errors and len(host.adapters()) == 1
+        await host.remove_adapter("discord")
+
+    monkeypatch.setattr("mercury.platforms.discord.DiscordAdapter.connect", connect)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["disable", "remove", "shutdown", "reconnect"])
+def test_discord_control_cancels_stale_retry(tmp_path, monkeypatch, action):
+    async def connect(self):
+        self.retryable_failure = True
+        return False
+
+    async def run():
+        manager = bridges.Bridges(MercuryHost(), tmp_path)
+        manager.entries["discord"] = SETTINGS
+        await manager.apply("discord")
+        task = manager._discord_retry
+        if action == "shutdown":
+            await manager.stop_retries()
+        else:
+            await manager.change({"action": action, "platform": "discord"})
+        assert task.cancelled()
+        assert (manager._discord_retry is not None) == (action == "reconnect")
+        await manager.stop_retries()
+
+    monkeypatch.setattr("mercury.platforms.discord.DiscordAdapter.connect", connect)
+    asyncio.run(run())

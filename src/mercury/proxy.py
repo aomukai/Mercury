@@ -840,8 +840,13 @@ def worker_activity():
     assignments and the memory store (worker_memory_read) reports past memories; neither shows
     what the mind is doing now.
     """
+    return mind_activity(WORKER, WORKER_MIND)
+
+
+def mind_activity(client, mind_id):
+    """Read activity from exactly one host and mind, including non-dispatched IDE work."""
     try:
-        result = WORKER.active_tasks(WORKER_MIND)
+        result = client.active_tasks(mind_id)
     except ControlRoomError as error:
         return {"error": str(error)}
     if not isinstance(result, dict) or not isinstance(result.get("tasks"), list):
@@ -857,7 +862,7 @@ def worker_activity():
             return None
         if chat not in conversations:
             try:
-                rows = WORKER.conversation(WORKER_MIND, chat, timeout=4).get("turns") or []
+                rows = client.conversation(mind_id, chat, timeout=4).get("turns") or []
             except ControlRoomError:
                 rows = []
             conversations[chat] = {row["id"]: row for row in rows if isinstance(row, dict) and row.get("id")}
@@ -892,7 +897,7 @@ def worker_activity():
         report["tasks"].append(entry)
 
     try:
-        recent = WORKER.recent_worker_turns(WORKER_MIND)
+        recent = client.recent_worker_turns(mind_id)
     except sqlite3.Error:
         report["recent_unavailable"] = True
         return report
@@ -924,7 +929,12 @@ def _worker_question(message):
     message = str(message or "").strip()
     if not message:
         raise ControlRoomError(400, "Enter a worker task message.")
-    return "[Hermes] " + message + OUTCOME_INSTRUCTION
+    try:
+        mind = PERSONAL.personal_ai(timeout=4) or {}
+    except (ControlRoomError, sqlite3.Error, OSError):
+        mind = {}
+    label = " ".join(str(mind.get("name") or "").split()).replace("[", "(").replace("]", ")")
+    return f"[{label or 'Mercury'}] " + message + OUTCOME_INSTRUCTION
 
 
 def cores_list():
@@ -2241,6 +2251,12 @@ def run_chat(payload, admission=None):
         _ADMISSION.value = None
 
 
+CONSULT_PREFIX = "[Lantern Line consultation] "
+_CONSULT_BLOCKED = {"lantern_worker_start", "lantern_worker_steer", "lantern_worker_cancel",
+                    "lantern_worker_answer_decision", "lantern_worker_notify", "request_local_task",
+                    "request_history_review", "skill_manage"}
+
+
 def _chat_turn(payload, scope):
     messages = [dict(m) for m in payload.get("messages", [])]
     if not messages:
@@ -2273,6 +2289,10 @@ def _chat_turn(payload, scope):
         (str(m.get("content") or "") for m in reversed(messages)
          if m.get("role") == "user" and isinstance(m.get("content"), str)), "",
     )
+    consultation = origin_question.startswith(CONSULT_PREFIX)
+    if consultation:
+        tools = [tool for tool in tools if tool["function"]["name"] not in _CONSULT_BLOCKED]
+        messages[0]["content"] += "\nAnswer the consulting worker directly. Do not delegate or start work."
     base = {k: v for k, v in payload.items() if k not in ("messages", "tools", "tool_choice", "stream")}
     base["stream"] = False
     for _ in range(MAX_LOOP):
@@ -2285,6 +2305,8 @@ def _chat_turn(payload, scope):
         if not calls:
             STATE.drop_turn(request_key, scope)
             return response
+        if consultation and any((c.get("function") or {}).get("name") in _CONSULT_BLOCKED for c in calls):
+            raise RuntimeError("Lantern Line consultations cannot start or modify work.")
         internal = [c for c in calls if (c.get("function") or {}).get("name") in {t["function"]["name"] for t in TOOLS}]
         passthrough = [c for c in calls if c not in internal]
         if passthrough:

@@ -4,6 +4,7 @@ import asyncio
 from contextlib import contextmanager
 import hashlib
 import json
+import logging
 import os
 import re
 import socket
@@ -132,6 +133,7 @@ class Bridges:
 
         self.mcp = Access(self)
         self.lock = asyncio.Lock()
+        self._discord_retry = None
         self.errors = {}
         legacy_token = os.environ.pop("DISCORD_BOT_TOKEN", "")
         if self.path.exists():
@@ -187,7 +189,25 @@ class Bridges:
             personal_port=self.host.config.get("personal_port"),
         )
 
-    async def apply(self, p):
+    async def stop_retries(self):
+        task, self._discord_retry = self._discord_retry, None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _retry_discord(self, delay):
+        await asyncio.sleep(delay)
+        async with self.lock:
+            if self._discord_retry is asyncio.current_task():
+                try:
+                    await self.apply("discord", delay=min(300, delay * 2))
+                finally:
+                    if self._discord_retry is asyncio.current_task():
+                        self._discord_retry = None
+
+    async def apply(self, p, *, delay=5):
+        if p == "discord" and self._discord_retry is not asyncio.current_task():
+            await self.stop_retries()
         await self.host.remove_adapter(p)
         self.errors.pop(p, None)
         entry = self.entries.get(p, {})
@@ -214,6 +234,11 @@ class Bridges:
         if adapter:
             await adapter.disconnect()
         if p in self.errors:
+            return
+        if p == "discord" and getattr(adapter, "retryable_failure", False) is True:
+            self.errors[p] = f"Temporary connection failure. Retrying in {delay} seconds."
+            logging.getLogger(__name__).warning("Discord connection failed. Retrying in %ds", delay)
+            self._discord_retry = asyncio.create_task(self._retry_discord(delay), name="discord:retry")
             return
         self.errors[p] = (
             "Could not connect. Check the bot token, network and gateway intents."

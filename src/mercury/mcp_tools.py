@@ -16,6 +16,9 @@ from .skills import SECRET_RE
 
 # Capability, description, required strings, optional strings.
 TOOLS = {
+    "mercury_activity": ("activity", "Read personal active tasks, decisions and recent native results.", (), ()),
+    "consult_mercury": ("chat", "Consult the personal mind without worker dispatch. May save memories.",
+                        ("message",), ("thread",)),
     "recall": ("recall", "Search personal Mycelium. Omit query for recent memories.", (), ("query",)),
     "remember": ("remember", "Save a durable personal memory with the user's permission.", ("text",), ()),
     "list_skills": ("skills", "List Mercury skills.", (), ("category",)),
@@ -85,9 +88,17 @@ def history(root, mind, args):
 def execute(config, name, args):
     from . import proxy
 
-    if name in ("recall", "remember", "search_history", "read_conversation"):
+    if name in ("mercury_activity", "recall", "remember", "search_history", "read_conversation"):
         client = ControlRoomClient(config["personal_root"], port=config["personal_port"])
-        mind = client.personal_ai()["id"]
+        personal = client.personal_ai()
+        if not personal:
+            raise Refused("Mercury has no personal mind.")
+        mind = personal["id"]
+        if name == "mercury_activity":
+            report = proxy.mind_activity(client, mind)
+            if report.get("error"):
+                raise Refused("Personal activity is unavailable.")
+            return {"mind": personal.get("name"), **report}
         if name == "recall":
             rows = client.worker_memory(mind, args.get("query", ""), limit=12)["memories"]
             return {"memories": [{k: row.get(k) for k in ("id", "createdAt", "text")} for row in rows]}
@@ -95,14 +106,17 @@ def execute(config, name, args):
             saved = client.request("POST", f"/api/mycelia/{mind}/memories", {"text": args["text"]})
             return {"id": saved["id"], "saved": True}
         return history(config["personal_root"], mind, args)
-    if name == "ask_mercury":
+    if name in ("ask_mercury", "consult_mercury"):
         from uuid import uuid4
         from .gateway import MercuryChat
 
         thread = args.get("thread") or uuid4().hex
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", thread):
             raise Refused("Use a short alphanumeric thread name.")
-        reply = MercuryChat(config=config).send("mcp|" + thread + "||operator", args["message"])
+        channel, message = "mcp", args["message"]
+        if name == "consult_mercury":
+            channel, message = "consult", proxy.CONSULT_PREFIX + message
+        reply = MercuryChat(config=config).send(channel + "|" + thread + "||operator", message)
         return {"thread": thread, "reply": reply["reply"]}
     functions = dict(
         list_skills=proxy.skills_list,
@@ -172,10 +186,10 @@ class Access:
             or any(not args.get(k, "").strip() for k in required)
         ):
             raise Refused("Invalid tool arguments.")
-        if name == "ask_mercury" and self.chat_lock.locked():
+        if name in ("ask_mercury", "consult_mercury") and self.chat_lock.locked():
             raise Refused("Mercury is already answering an MCP chat. Try again shortly.")
         try:
-            if name == "ask_mercury":
+            if name in ("ask_mercury", "consult_mercury"):
                 async with self.chat_lock:
                     result = await asyncio.to_thread(execute, self.gateway.host.config, name, args)
             else:

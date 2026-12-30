@@ -13,7 +13,7 @@ license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Mercury" }]
 # Runtime dependencies are added only when a component genuinely needs one.
 # The ported integration core is stdlib-only on purpose.
-dependencies = ["mcp>=1.20,<2", "aiohttp>=3.10,<4", "discord.py>=2.7,<3"]
+dependencies = ["mcp>=1.20,<2", "aiohttp>=3.10,<4", "discord.py>=2.7,<3", "Pillow>=11"]
 
 [project.optional-dependencies]
 # Keep the legacy install extra valid. Discord is included by default.

@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 
-from . import chat_activity
+from . import chat_activity, chat_attachments
 
 PAIRING_APP_ID = 0x43525031
 # The immutable per-turn view of a card the personal host resolves against. A
@@ -213,7 +213,7 @@ class ControlRoomClient:
             payload = None
             if body is not None:
                 headers["Content-Type"] = "application/json"
-                payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                payload = chat_attachments.encode_body(body)
             conn.request(method, path, payload, headers)
             response = conn.getresponse()
             raw = response.read()
@@ -330,6 +330,10 @@ class ControlRoomClient:
             body["conversationId"] = conversation_id
         if files:
             body["files"] = files
+            try:
+                body["files"] = chat_attachments.fit_files(body, codex=(core or {}).get("cli") == "codex")
+            except chat_attachments.AttachmentError as exc:
+                raise ControlRoomError(413, str(exc)) from exc
         return self.request("POST", f"/api/mycelia/{mind_id}/simple-chat", body)
 
     def simple_chat_thread(self, mind_id: str, preset_id: str, conversation_id: str):

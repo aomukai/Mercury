@@ -52,7 +52,7 @@ restart them instead of launching duplicate processes.
 3. Ask for a harmless topic you know is in personal memory. A successful
    empty result means the request worked but found no matches.
 4. Optionally enable Skills and reconnect. Ask the client to list skills
-   and read `lantern-line-dispatch` and `mind-reading`.
+   and read `lantern-line-dispatch`, `mind-reading` and `gramps`.
 
 The installer adds missing procedures to `~/.local/share/mercury/skills`
 or your configured skill directory. It preserves matching local skills.
@@ -115,6 +115,11 @@ and delivery implementations and are excluded from the available list.
 
 ### Storage and migration
 
+When Discord login fails because of DNS, connection errors, a READY timeout,
+rate limiting or a server error, Mercury retries after 5 seconds and doubles
+the delay up to 5 minutes. Disabling or removing the bridge cancels retries.
+Invalid credentials and disallowed intents require a settings change.
+
 The first gateway start imports existing platform entries, including Discord's
 service token and home channel. Subsequent starts use the private store keyed by
 the Mercury state database path under `~/.config/mercury/`. A removed configuration
@@ -147,9 +152,10 @@ independent filesystem or shell access.
 | Recall (default) | `recall` | Search the personal Mycelium, or omit the query for recent entries |
 | Save memories | `remember` | Explicitly capture text in the same Mycelium |
 | Skills | `list_skills`, `read_skill` | Read active Mercury skills |
+| Activity | `mercury_activity` | Read the personal mind’s active tasks, pending questions and recent native reply excerpts, including work started in the IDE. |
 | History | `search_history`, `read_conversation` | Search personal simple-chat text across cores, then use the returned conversation ID to read the latest 30 messages |
 | Tasks | `dispatch`, `status`, `steer`, `cancel` | Use Mercury's existing worker dispatch registry, including existing tasks. Choose workbench or ide. IDE starts require a granted workspace name or ID. Use the full dispatch ID for follow-ups. |
-| Direct chat | `ask_mercury` | Start a chat using Mercury's selected chat core or reuse the returned thread name |
+| Direct chat | `ask_mercury`, `consult_mercury` | Start a chat using Mercury's selected chat core or reuse the returned thread name |
 
 Direct chat allows Mercury's usual tools, memory capture and worker delegation
 even when the corresponding direct MCP tools are hidden. Enable it only for
@@ -158,3 +164,58 @@ calls, including calls from connected clients. Reconnect to refresh discovery.
 **Disable all** blocks further tool calls and leaves already started work running.
 The private gateway directory holds the policy in `mcp.json`. The generated client
 configuration contains local paths and no authentication secrets.
+
+## Routing a shared core registry through Mercury
+
+For a separate Control Room host running Vesta, save Mercury's tool proxy as
+an OpenAI-compatible provider on that host. In the host's `--core-registries`
+JSON file, set `"default_endpoint": "<local proxy provider ID>"` on the trusted
+registry entry. Use a Control Room build supporting this field. Restart that
+host once. New registry providers then work without editing the alias list.
+
+Enable this only when all providers in that registry should be routable.
+Mercury must know the same registry ID and data root. Explicit `endpoints`
+aliases take priority. Mercury still routes each signed turn to the original
+registry provider and checks its destination fingerprint.
+
+## Gramps code review
+
+Run `mercury --install-skills` to add missing starter skills. With Skills enabled,
+ask “Gramps, review this diff for regressions before merge.” The `gramps`
+skill gives a second opinion with concrete fixes and regression checks.
+Read-only behavior is an instruction to the current model. The skill does
+not change tool permissions or start a separate reviewer.
+
+## Consulting Mercury from Control Room
+
+Connect the Mercury MCP entry to the worker CLI and reconnect it after
+permission changes. The Control Room `mind-reading` skill uses Recall,
+Activity and History independently. The activity feed covers host tasks
+and recent native turns. It cannot establish whether every messenger is idle.
+
+The `lantern-line` skill uses `consult_mercury` under Direct chat. Pass a
+message and reuse the returned thread for follow-ups from the same worker.
+Consultations have their own thread namespace. The Mercury proxy blocks
+worker dispatch, steering and background commissions during consultation.
+Update both the gateway and proxy before using this feature. Direct chat
+also enables ordinary `ask_mercury`, which can delegate. Both can capture
+memories. Permissions apply to all connected MCP clients.
+
+Outgoing worker tasks use the personal mind's current display name in
+brackets, falling back to `[Mercury]` if the name is unavailable.
+
+### Worker tools in native Codex chat
+
+A trusted Mercury SimpleChat card running native Codex bypasses the chat
+proxy. On a Control Room host with native Mercury worker support, set
+`CONTROL_ROOM_MERCURY_CHECKOUT` to this absolute checkout and
+`CONTROL_ROOM_MERCURY_MIND` to the dedicated personal mind ID on that host
+only. Match the proxy's `MERCURY_WORKER_WORKSPACE`. This integration assumes
+the same OS account, standard Mercury data paths and ports, and a matching
+installation in the checkout's `.venv`. Restart the idle personal host.
+
+The opted-in native card receives the mind-reading and lantern-line-dispatch
+starters and launches `mercury.native_worker` over stdio. It has the proxy's
+worker read and dispatch capabilities, including steering and cancellation.
+Enable it only for a mind trusted to exercise those capabilities. The public
+Mercury MCP permissions do not manage this private native chat connection.

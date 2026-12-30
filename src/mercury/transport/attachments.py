@@ -36,6 +36,10 @@ MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024
 _DOWNLOAD_TIMEOUT_SECONDS = 30.0
 _MAX_FILENAME_CHARS = 255
 
+# A real User-Agent. urllib's default ("Python-urllib/x.y") is refused with HTTP 403
+# by some CDNs (Discord's, for one), which made every image attachment unreadable.
+_DEFAULT_USER_AGENT = "Mercury/0.1"
+
 # Suffixes gateway._attachment_entries will inline as text when the mime is generic.
 _TEXT_SUFFIXES = frozenset({
     ".txt", ".md", ".py", ".json", ".csv", ".rs", ".cs", ".js", ".ts", ".yaml", ".yml",
@@ -128,7 +132,10 @@ def download_attachment(url: str, dest_dir: Optional[str | Path] = None, *,
     body is read under *max_bytes*, the filename normalised, and the mime resolved
     from the declared type, then the response's own ``Content-Type``, then the name.
     """
-    request = urllib.request.Request(str(url), headers=dict(headers or {}))
+    request_headers = dict(headers or {})
+    if not any(key.lower() == "user-agent" for key in request_headers):
+        request_headers["User-Agent"] = _DEFAULT_USER_AGENT
+    request = urllib.request.Request(str(url), headers=request_headers)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body = _read_bounded(response, int(max_bytes))

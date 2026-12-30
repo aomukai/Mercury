@@ -111,6 +111,7 @@ class DiscordAdapter(BaseAdapter):
         self._bot_task: Optional[asyncio.Task] = None
         self._ready = asyncio.Event()
         self._bot_user_id: Optional[str] = None
+        self.retryable_failure = False
         self._warned_fail_closed = False
 
     # -- lifecycle ----------------------------------------------------------
@@ -120,6 +121,7 @@ class DiscordAdapter(BaseAdapter):
         ``is_reconnect`` has no distinct behaviour: discord.py resumes a dropped gateway
         itself while the client lives, so a fresh client only follows a full disconnect.
         """
+        self.retryable_failure = False
         if self._connected:
             return True
         if not self.token:
@@ -171,8 +173,15 @@ class DiscordAdapter(BaseAdapter):
 
         self._bot_task.add_done_callback(finished)
         ready = asyncio.create_task(self._ready.wait(), name=f"{self.name}:ready")
-        done, _ = await asyncio.wait({self._bot_task, ready}, timeout=self._connect_timeout,
-                                     return_when=asyncio.FIRST_COMPLETED)
+        try:
+            done, _ = await asyncio.wait({self._bot_task, ready}, timeout=self._connect_timeout,
+                                         return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            await self._teardown(client)
+            raise
+        finally:
+            ready.cancel()
+            await asyncio.gather(ready, return_exceptions=True)
         if ready in done and not self._bot_task.done():
             self._connected = True
             return True
@@ -181,6 +190,11 @@ class DiscordAdapter(BaseAdapter):
         if self._bot_task in done:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 error = self._bot_task.exception()
+        # DNS/connect errors, READY timeouts, rate limits and server failures can clear
+        # without changing settings. Bad credentials and privileged intents need an operator.
+        status = getattr(error, "status", None)
+        self.retryable_failure = (error is None or isinstance(error, OSError)
+                                  or status == 429 or (isinstance(status, int) and 500 <= status < 600))
         logger.error("[%s] Discord connection failed: %s", self.name,
                      type(error).__name__ if error else "timed out waiting for READY")
         await self._teardown(client)
@@ -485,13 +499,31 @@ class DiscordAdapter(BaseAdapter):
             return False
         return True
 
-    async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
-        channel = await self._resolve_channel(chat_id)
-        if channel is None:
-            return
+    async def _deliver(self, event: Any) -> str:
+        # Keep Discord's refresh loop alive only while this turn is processing.
+        # A slow typing request must never delay dispatch.
+        source = getattr(event, "source", None)
+        target = getattr(source, "thread_id", None) or getattr(source, "chat_id", None)
+        if not target:
+            return await super()._deliver(event)
+        indicator = asyncio.create_task(self._show_typing(str(target), continuous=True))
         try:
+            return await super()._deliver(event)
+        finally:
+            indicator.cancel()
+            await asyncio.gather(indicator, return_exceptions=True)
+
+    async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
+        await self._show_typing(chat_id, continuous=False)
+
+    async def _show_typing(self, chat_id: str, *, continuous: bool) -> None:
+        try:
+            channel = await self._resolve_channel(chat_id)
+            if channel is None:
+                return
             async with channel.typing():
-                pass
+                if continuous:
+                    await asyncio.Future()  # Cancelled when delivery finishes.
         except Exception:  # noqa: BLE001 - a missing indicator must never break a turn
             logger.debug("[%s] send_typing failed for %s", self.name, chat_id)
 

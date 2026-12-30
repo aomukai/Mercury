@@ -460,6 +460,7 @@ class _ProxyStackTestCase(unittest.TestCase):
         for patcher in (
             patch.object(proxy, "UPSTREAM_BASE", self.provider.base_url),
             patch.object(proxy, "upstream_key", return_value="sk-test"),
+            patch.object(proxy.PERSONAL, "personal_ai", return_value={"name": "Vesta"}),
             patch.object(proxy, "WORKER", client),
             patch.object(proxy, "WORKER_MIND", MIND),
             patch.object(proxy, "WORKER_WORKSPACE", WORKSPACE),
@@ -488,6 +489,22 @@ class _ProxyStackTestCase(unittest.TestCase):
 
 
 class WorkerStartFlowTest(_ProxyStackTestCase):
+    def test_sender_tracks_renames_and_missing_pairing(self):
+        with patch.object(proxy.PERSONAL, "personal_ai", side_effect=[
+                {"name": "Aster"}, {"name": "Wren"}, sqlite3.OperationalError("offline")]):
+            for name in ("Aster", "Wren", "Mercury"):
+                self.assertTrue(proxy._worker_question("check").startswith(f"[{name}] check"))
+
+    def test_consultation_cannot_redispatch_even_with_a_fabricated_call(self):
+        self.provider.script = [_tool_calls(_call("lantern_worker_start",
+            {"message": "recursive", "surface": "ide"}, "recursive"))]
+        with self.assertRaisesRegex(RuntimeError, "cannot start"):
+            proxy.run_chat({"model": MODEL, "messages": [
+                {"role": "user", "content": proxy.CONSULT_PREFIX + "Any preferences?"}]})
+        self.assertNotIn("lantern_worker_start", [t["function"]["name"] for t in self.provider.calls[0]["tools"]])
+        self.assertEqual(self.worker.starts, [])
+
+
     def test_ide_dispatch_starts_under_the_host_continuation_contract(self):
         self.provider.script = [
             _tool_calls(_call("lantern_worker_start",
@@ -512,11 +529,11 @@ class WorkerStartFlowTest(_ProxyStackTestCase):
         started = self.worker.starts[0]
         self.assertEqual(started["workspaceId"], WORKSPACE)
         self.assertEqual(started["presetId"], "worker-core")
-        self.assertTrue(started["question"].startswith("[Hermes] audit the proxy"))
+        self.assertTrue(started["question"].startswith("[Vesta] audit the proxy"))
         self.assertTrue(started["rollover"])
         self.assertEqual(started["continuationOwner"], "host")
         rows = [r for r in self.registry.list(surface="ide")
-                if str(r["message"]).startswith("[Hermes] audit the proxy")]
+                if str(r["message"]).startswith("[Vesta] audit the proxy")]
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["status"], "running")
         self.assertEqual(rows[0]["workspace_id"], WORKSPACE)

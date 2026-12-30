@@ -147,6 +147,7 @@ async def run(config: dict[str, Any]) -> int:
         async with await bridges.start():
             await _serve(host)
     finally:
+        await bridges.stop_retries()
         await host.stop()
     return 0
 

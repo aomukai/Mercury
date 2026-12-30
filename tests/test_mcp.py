@@ -27,6 +27,10 @@ def test_policy_and_routing(tmp_path, monkeypatch):
             await call("remember", text="no")
         with pytest.raises(Refused):
             await call("recall", mind="other")
+        with pytest.raises(Refused):
+            await call("mercury_activity")
+        with pytest.raises(Refused):
+            await call("consult_mercury", message="hello")
         with patch("mercury.mcp_tools.ControlRoomClient") as client:
             personal = client.return_value
             personal.personal_ai.return_value = {"id": "personal"}
@@ -40,6 +44,15 @@ def test_policy_and_routing(tmp_path, monkeypatch):
                 dict(action="mcp_configure", settings={"permissions": gateway.mcp.summary()["groups"]})
             )
             assert Bridges(host, tmp_path).mcp.permissions == gateway.mcp.permissions
+            personal.active_tasks.return_value = {"tasks": [{"turnId": "a", "conversationId": "c",
+                                                             "states": ["approval"]}]}
+            personal.conversation.return_value = {"turns": [{"id": "a", "pendingDecision": {"question": "Proceed?"}}]}
+            personal.recent_worker_turns.return_value = []
+            report = await call("mercury_activity")
+            personal.active_tasks.assert_called_once_with("personal")
+            assert report["tasks"][0]["decision_question"] == "Proceed?"
+            with pytest.raises(Refused):
+                await call("mercury_activity", mind="worker")
             personal.request.return_value = {"id": "record"}
             assert (await call("remember", text="lesson"))["saved"]
             personal.request.assert_called_with("POST", "/api/mycelia/personal/memories", {"text": "lesson"})
@@ -59,6 +72,10 @@ def test_policy_and_routing(tmp_path, monkeypatch):
             chat.return_value.send.return_value = {"reply": "hi"}
             assert (await call("ask_mercury", message="hello", thread="test"))["reply"] == "hi"
             chat.return_value.send.assert_called_once_with("mcp|test||operator", "hello")
+            result = await call("consult_mercury", message="preferences?", thread="test")
+            assert result == {"thread": "test", "reply": "hi"}
+            chat.return_value.send.assert_called_with("consult|test||operator",
+                                                      "[Lantern Line consultation] preferences?")
         gateway.mcp.configure({"permissions": []})
         with pytest.raises(Refused):
             await call("recall")

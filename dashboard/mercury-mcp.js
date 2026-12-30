@@ -3,6 +3,7 @@
   const labels = {
     recall: "Recall personal memories",
     remember: "Save new memories",
+    activity: "Read personal tasks, pending decisions and recent native replies",
     history: "Search and read personal chat history",
     skills: "List and read skills",
     tasks: "Dispatch, inspect, steer and cancel Control Room work",

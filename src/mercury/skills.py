@@ -476,7 +476,7 @@ def install_starters(library):
         fields, body, _ = parse_skill_text(source.read_text(encoding="utf-8"))
         library.create(source.stem, fields["description"], body,
                        rationale="Install bundled Mercury procedures",
-                       evidence=source.name, authorization_reference="mercury --install-skills")
+                       evidence=f"Missing bundled skill {source.name}", authorization_reference="mercury --install-skills")
         installed.append(source.stem)
     return installed
 

@@ -3,7 +3,7 @@ from mercury.skills import SkillLibrary, install_starters
 
 def test_install_preserves_custom_skills(tmp_path):
     library = SkillLibrary(tmp_path / "skills", tmp_path / "history")
-    assert install_starters(library) == ["lantern-line-dispatch", "mind-reading"]
+    assert install_starters(library) == ["gramps", "lantern-line-dispatch", "mind-reading"]
     path, _ = library.resolve("mind-reading")
     custom = library.root / "custom"
     custom.mkdir()
