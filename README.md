@@ -3,7 +3,7 @@
 For an agent-assisted install, point your CLI at [AGENTS.md](AGENTS.md).
 
 **Bring your own CLI.** Connect an MCP client or messenger to Control Room.
-Vesta provides browser chat and an IDE. Mercury lets you recall Mycelium
+Mercury provides browser chat and an IDE, it lets you recall Mycelium
 memories, use reusable procedures and delegate work from another client.
 You can start with just a local CLI and no messenger account.
 
