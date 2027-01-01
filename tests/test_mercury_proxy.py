@@ -854,13 +854,13 @@ class LocalTaskCommissionTest(_ProxyStackTestCase):
         self.assertEqual(pending["agreed_scope"], self.OPERATOR)
         self.assertEqual(pending["completion_criteria"], self.OPERATOR)
 
-    def test_the_surface_teaches_that_an_agentic_commission_maps_to_the_tool(self):
+    def test_the_surface_is_identity_and_memory_only(self):
         prompt = proxy.MERCURY_PROMPT
-        self.assertIn("request_local_task is how you enter your own agentic mode", prompt)
-        self.assertIn("cores_list only lists Control Room cards and switches nothing", prompt)
-        # The guards the mapping must not weaken.
-        self.assertIn("never invent a model/provider list or switch cores automatically", prompt)
-        self.assertIn("discussion alone is not", prompt)
+        self.assertIn("You are Vesta", prompt)
+        self.assertIn("memories persist across conversations", prompt)
+        self.assertIn("respect the user's decisions", prompt)
+        self.assertNotIn("request_local_task", prompt)
+        self.assertNotIn("worker_activity", prompt)
         description = next(t for t in proxy.TOOLS
                            if t["function"]["name"] == "request_local_task")["function"]["description"]
         self.assertIn("agentic mode", description)
@@ -933,14 +933,12 @@ class WorkerActivityTest(_ProxyStackTestCase):
         with patch.object(proxy.WORKER, "active_tasks", return_value={}):
             self.assertIn("error", proxy.worker_activity())
 
-    def test_the_surface_names_the_live_feed_and_forbids_dispatching_for_status(self):
+    def test_the_surface_keeps_worker_activity_out_of_the_prompt(self):
         names = [t["function"]["name"] for t in proxy.TOOLS]
         self.assertIn("worker_activity", names)
         schema = next(t for t in proxy.TOOLS if t["function"]["name"] == "worker_activity")
         self.assertEqual(schema["function"]["parameters"]["properties"], {})
-        prompt = proxy.MERCURY_PROMPT
-        self.assertIn("worker_activity", prompt)
-        self.assertIn("NEVER start, restart, resume or dispatch work to answer it", prompt)
+        self.assertNotIn("worker_activity", proxy.MERCURY_PROMPT)
 
 
 if __name__ == "__main__":

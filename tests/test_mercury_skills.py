@@ -123,7 +123,7 @@ class ProxySkillToolTests(unittest.TestCase):
         self.assertIn("Read.", view["text"])
         self.assertEqual(list(self.history.glob("*")) if self.history.exists() else [], [])
         self.assertEqual(before, {str(p): p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
-        self.assertIn("NEVER requires a skill edit", proxy.MERCURY_PROMPT)
+        self.assertIn("You are Vesta", proxy.MERCURY_PROMPT)
         self.assertIn("skill_manage", [t["function"]["name"] for t in proxy.TOOLS])
 
     def test_skill_manage_create_and_improve_via_internal_tool(self):
