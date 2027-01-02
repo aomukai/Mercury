@@ -3,10 +3,12 @@
 import asyncio
 from contextlib import contextmanager
 import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import socket
 import tempfile
 from pathlib import Path
@@ -48,6 +50,11 @@ def location(config):
     return Path.home() / ".config" / "mercury" / key
 
 
+# Windows has no Unix-domain sockets in CPython, so the gateway publishes a
+# loopback TCP control endpoint (port + per-start token) in this file instead.
+CONTROL_FILE = "control.json"
+
+
 @contextmanager
 def control_path(root):
     # AF_UNIX paths are limited to 107 bytes on Linux. Use a directory
@@ -63,10 +70,28 @@ def control_path(root):
         os.close(fd)
 
 
+def _windows_control(root):
+    """Read the loopback control endpoint a Windows gateway published for *root*."""
+    data = json.loads((Path(root) / CONTROL_FILE).read_text(encoding="utf-8"))
+    port, token = int(data["port"]), str(data["token"])
+    if not 0 < port < 65536 or not token:
+        raise ValueError("Invalid Mercury control endpoint.")
+    return port, token
+
+
 def request(body, *, root=None, timeout=55):
+    base = root or location(load_core_config())
+    if os.name == "nt":
+        port, token = _windows_control(base)
+        payload = {**body, "_control_token": token}
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as client:
+            client.settimeout(timeout)
+            client.sendall(json.dumps(payload).encode() + b"\n")
+            with client.makefile("rb") as stream:
+                return json.loads(stream.readline(4194304))
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(timeout)
-        with control_path(root or location(load_core_config())) as path:
+        with control_path(base) as path:
             client.connect(path)
         client.sendall(json.dumps(body).encode() + b"\n")
         with client.makefile("rb") as stream:
@@ -129,6 +154,7 @@ class Bridges:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.root.chmod(0o700)
         self.path = self.root / "bridges.json"
+        self.control_token = None
         from .mcp_tools import Access
 
         self.mcp = Access(self)
@@ -159,14 +185,18 @@ class Bridges:
             os.environ.pop("DISCORD_HOME_CHANNEL_THREAD_ID", None)
 
     def write(self, entries):
-        with tempfile.NamedTemporaryFile(dir=self.root, delete=False) as f:
-            try:
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=self.root, delete=False) as f:
+                tmp = Path(f.name)
                 f.write(json.dumps(entries).encode())
                 f.flush()
                 os.fsync(f.fileno())
-                os.replace(f.name, self.path)
-            finally:
-                Path(f.name).unlink(missing_ok=True)
+            # Close the temp file before replacing it: Windows cannot rename an open file.
+            os.replace(tmp, self.path)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
         self.entries = entries
 
     def summary(self):
@@ -288,6 +318,11 @@ class Bridges:
     async def handle(self, reader, writer):
         try:
             body = json.loads(await asyncio.wait_for(reader.readline(), 5))
+            if self.control_token is not None:
+                if (not isinstance(body, dict)
+                        or not hmac.compare_digest(str(body.pop("_control_token", "")),
+                                                   self.control_token)):
+                    raise Refused("Control token mismatch.")
             if body.get("action") in ("mcp_list", "mcp_call"):
                 result = await self.mcp.handle(body)
             else:
@@ -302,5 +337,15 @@ class Bridges:
 
     async def start(self):
         await asyncio.gather(*(self.apply(p) for p in self.entries))
+        if os.name == "nt":
+            self.control_token = secrets.token_hex(24)
+            server = await asyncio.start_server(self.handle, "127.0.0.1", 0)
+            port = server.sockets[0].getsockname()[1]
+            target = self.root / CONTROL_FILE
+            tmp = self.root / f".{CONTROL_FILE}.{os.getpid()}"
+            tmp.write_text(json.dumps({"port": port, "token": self.control_token}),
+                           encoding="utf-8")
+            os.replace(tmp, target)
+            return server
         with control_path(self.root) as path:
             return await asyncio.start_unix_server(self.handle, path)

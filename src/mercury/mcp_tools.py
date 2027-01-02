@@ -161,14 +161,18 @@ class Access:
         groups = settings.get("permissions") if isinstance(settings, dict) else None
         if not isinstance(groups, list) or any(g not in GROUPS for g in groups):
             raise Refused("Unknown MCP permission.")
-        with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as f:
-            try:
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as f:
+                tmp = Path(f.name)
                 f.write(json.dumps({"permissions": groups}).encode())
                 f.flush()
                 os.fsync(f.fileno())
-                os.replace(f.name, self.path)
-            finally:
-                Path(f.name).unlink(missing_ok=True)
+            # Close the temp file before replacing it: Windows cannot rename an open file.
+            os.replace(tmp, self.path)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
         self.permissions = groups
         return self.summary()
 

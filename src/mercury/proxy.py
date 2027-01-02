@@ -22,6 +22,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
@@ -2070,6 +2071,12 @@ def _run_internal_tool(name, arguments):
     return text[:MAX_TOOL_RESULT] + ("\n[truncated]" if len(text) > MAX_TOOL_RESULT else "")
 
 
+def needs_opencode_session(base_url):
+    """Whether *base_url* is an OpenCode Go/Zen host that needs x-opencode-session."""
+    host = (urlsplit(base_url or "").hostname or "").lower().rstrip(".")
+    return host == "opencode.ai" or host.endswith(".opencode.ai")
+
+
 def _upstream(payload, admission=None):
     """Post one chat completion to the request's upstream.
 
@@ -2097,6 +2104,10 @@ def _upstream(payload, admission=None):
             raise RuntimeError("Mercury upstream API key is not configured.")
     headers = {"Content-Type": "application/json", "Accept": "application/json",
                "User-Agent": "Mercury/0.1", "Authorization": f"Bearer {key}"}
+    # Same as Control Room: OpenCode Go/Zen inference requires a fresh
+    # x-opencode-session id on every request.
+    if needs_opencode_session(base_url):
+        headers["x-opencode-session"] = uuid4().hex
     request = urllib.request.Request(
         base_url + "/chat/completions",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
