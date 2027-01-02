@@ -2446,6 +2446,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(400 if "error" in result else 200, result)
 
+        if not isinstance(result, dict):
+            self._json(502, {"error": {"message": "Notification delivery failed.",
+                                       "type": "mercury_proxy_error"}})
+            return
+
     def do_GET(self):
         if self.path == "/settings/bridges":
             return self._bridges()

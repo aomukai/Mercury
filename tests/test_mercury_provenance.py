@@ -241,7 +241,7 @@ class DiagnosticsJournalTests(unittest.TestCase):
                  "detail": "stale"}
         fresh = {"loggedAt": (now - datetime.timedelta(days=1)).isoformat(), "detail": "fresh"}
         self.journal.parent.mkdir(parents=True)
-        self.journal.write_text("\n".join(json.dumps(item) for item in (stale, fresh)) + "\n",
+        self.journal.write_text("\n".join(json.dumps(item) for item in (fresh, stale)) + "\n",
                                 encoding="utf-8")
 
         self.chat.record_provenance(REPLY)
