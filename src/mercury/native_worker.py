@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import re
 import sys
 
-from . import proxy
+from . import proxy, codegraph_local
 
 
 @dataclass(frozen=True)
@@ -50,14 +50,27 @@ async def serve(turn):
 
     @server.list_tools()
     async def tools():
-        return [
+        available = [
             Tool(name=f["name"], description=f["description"], inputSchema=f["parameters"])
             for item in proxy.TOOLS if (f := item["function"])["name"] in NAMES
         ]
 
+        _, projects = codegraph_local.configured()
+        if projects:
+            available.append(Tool(name="codegraph", description="Look up indexed code symbols, callers or callees. Verify against source before editing.",
+                inputSchema={"type": "object", "additionalProperties": False,
+                             "properties": {"project": {"enum": sorted(projects), "type": "string"},
+                                            "action": {"enum": list(codegraph_local.ACTIONS), "type": "string"},
+                                            "symbol": {"type": "string"}},
+                             "required": ["project", "action", "symbol"]}))
+        return available
+
     @server.call_tool()
     async def call(name, arguments):
-        result = await asyncio.to_thread(invoke, turn, name, arguments)
+        if name == "codegraph":
+            result = await asyncio.to_thread(codegraph_local.lookup, **arguments)
+        else:
+            result = await asyncio.to_thread(invoke, turn, name, arguments)
         return [TextContent(type="text", text=result)]
 
     async with stdio_server() as (reader, writer):

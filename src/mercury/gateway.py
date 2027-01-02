@@ -423,6 +423,29 @@ def _skill_command(args):
     )
 
 
+def _chat_control(thread_key, command):
+    # Never infer ownership from the latest active task or a shared core.
+    with DISPATCHES._connect() as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='chat_controls'").fetchone():
+            return None
+        row = db.execute("SELECT mind, request FROM chat_controls WHERE thread=?", (thread_key,)).fetchone()
+    if not row:
+        return None
+    mind, request = row
+    client = MercuryChat().client
+    state = client.request("GET", f"/api/simple-chat/activity/{request}", timeout=4)
+    if not state.get("active"):
+        return None
+    session = state.get("nativeSessionId")
+    if command == "status":
+        return "Chat request active. " + ("Native session attached. Use /cancel to stop it."
+                                         if session else "No native session reported yet.")
+    if not session:
+        return "Chat active, but no cancellable session reported yet. Try /cancel again shortly."
+    client.request("POST", f"/api/mycelia/{mind}/native/{session}/cancel", {}, timeout=5)
+    return "Stop requested for this chat turn. Queued messages remain queued."
+
+
 class MercuryChat:
     def __init__(self, config=None, cores=None):
         self.config = config or _config()
@@ -461,6 +484,13 @@ class MercuryChat:
         if not mind:
             raise ControlRoomError(503, "The personal mind has not been created on the dedicated personal host.")
         preset_id = core["id"]
+        request = chat_activity.request_id.get()
+        if request and thread_key.startswith("discord|"):
+            with DISPATCHES._connect() as db:
+                db.execute("CREATE TABLE IF NOT EXISTS chat_controls "
+                           "(thread TEXT PRIMARY KEY, mind TEXT, request TEXT)")
+                db.execute("INSERT OR REPLACE INTO chat_controls VALUES (?,?,?)",
+                           (thread_key, mind["id"], request))
         uid = None if new_conversation else self._thread_uid(thread_key)
         if new_conversation:
             result = self.client.simple_chat(
@@ -674,6 +704,14 @@ async def _chat_command(runner, event, source, command, args):
         invoked = copy.copy(event)
         invoked.text = prompt
         return await handle_mercury_event(runner, invoked, source, skill=args.split()[0])
+    if command in ("status", "cancel") and _thread_key(source).startswith("discord|"):
+        try:
+            reply = await asyncio.to_thread(_chat_control, _thread_key(source), command)
+        except Exception:
+            logger.exception("Chat control failed")
+            return "Cannot confirm chat status or cancellation. The host may be unreachable."
+        if reply:
+            return reply
     if command == "status":
         review = _review_service(runner).status_text()
         # P5: the completion notice is one sentence and points here; the last task's full report is
@@ -742,6 +780,11 @@ async def handle_mercury_event(runner, event, source, *, skill=None):
         # The host records this exact answer text, and the provenance lookup matches on it,
         # so keep it before Mercury's own notes are appended to what the user receives.
         host_answer = reply
+        # Preserve the host transcript and only trim confirmed, exact leading posts.
+        for line in result.get("_postedCommentary", ()):
+            if not reply.startswith(line + "\n\n"):
+                break
+            reply = reply[len(line):].lstrip("\n")
         if result.get("memoryWarning") and reply:
             # Routine: the operator asked a question, not for Mercury's bookkeeping. Log it.
             logger.info("Mercury chat turn was not saved to memory: %s", thread_key)

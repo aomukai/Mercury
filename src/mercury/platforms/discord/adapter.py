@@ -254,6 +254,12 @@ class DiscordAdapter(BaseAdapter):
         event, _source = await self._normalize_message(message)
         if event is None:
             return
+        if ((event.text or "").strip().lower() in ("/status", "/cancel")
+                and self._turn_is_running(self._event_session_key(event))):
+            from ...gateway import dispatch_mercury_input
+            reply = await dispatch_mercury_input(self._runner, event, _source, {"id": None})
+            await self.send(str(_source.chat_id), reply, reply_to=event.message_id)
+            return
         await self.handle_message(event)
 
     async def _normalize_message(self, message: Any) -> tuple[Optional[MessageEvent], Optional[SessionSource]]:

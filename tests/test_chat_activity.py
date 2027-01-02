@@ -102,3 +102,44 @@ class ChatActivityTests(unittest.IsolatedAsyncioTestCase):
         result = terminal_outcome.classify(status=503, message="The completion provider request timed out.")
         self.assertEqual(result.kind, terminal_outcome.TIMED_OUT)
         self.assertNotIn("unavailable", result.text)
+
+    def test_cancel_targets_only_bound_live_request(self):
+        import sqlite3
+        with patch.object(gateway, "DISPATCHES") as store, patch.object(gateway, "MercuryChat") as chat:
+            db = sqlite3.connect(":memory:")
+            self.addCleanup(db.close)
+            db.execute("CREATE TABLE chat_controls(thread, mind, request)")
+            db.execute("INSERT INTO chat_controls VALUES ('mine','scope','key')")
+            store._connect.return_value = db
+            request = chat.return_value.client.request
+            self.assertIsNone(gateway._chat_control("other", "cancel"))
+            request.assert_not_called()
+            request.return_value = {"active": False}
+            self.assertIsNone(gateway._chat_control("mine", "cancel"))
+            request.assert_called_once_with("GET", "/api/simple-chat/activity/key", timeout=4)
+            request.return_value = {"active": True, "nativeSessionId": "turn"}
+            self.assertIn("Stop requested", gateway._chat_control("mine", "cancel"))
+            request.assert_called_with("POST", "/api/mycelia/scope/native/turn/cancel", {}, timeout=5)
+
+    async def test_public_commentary_arrives_while_send_is_blocked(self):
+        received = threading.Event()
+        posts = []
+        line = "I’ll check the transfer on Trainbox."
+
+        async def publish(body, mid):
+            posts.append((body, mid))
+            received.set()
+            return "123"
+
+        def send():
+            path = self.root / "mercury-activity" / chat_activity.request_id.get()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+                for event in [["reasoning", "private"], ["publicCommentary", line]]:
+                    sender.sendto(json.dumps(event).encode(), str(path))
+            self.assertTrue(received.wait(2))
+            return {"reply": line + "\n\nDone."}
+
+        result = await chat_activity.run(send, publish)
+        self.assertEqual(posts, [(line, "")])
+        self.assertEqual(result["_postedCommentary"], [line])
+        self.assertEqual(result["reply"], line + "\n\nDone.")

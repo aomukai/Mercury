@@ -755,7 +755,7 @@ async def publish_activity(runner, source, text, message_id=""):
         adapter = runner._delivery_adapter_for(source)
         if not callable(getattr(adapter, "edit_message", None)):
             return message_id
-        text = _neutralize_mentions(activity.compact(text))
+        text = _neutralize_mentions(text if len(text) <= 1500 else activity.compact(text))
         if message_id:
             if message_id.isdigit():
                 await adapter.edit_message(source.chat_id, message_id, text)

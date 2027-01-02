@@ -1,5 +1,7 @@
 import datetime
 import json
+import multiprocessing
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -9,7 +11,7 @@ from unittest.mock import patch
 
 from mercury.gateway import MercuryChat, handle_mercury_event
 from mercury.provenance import (DIAGNOSTIC_RETENTION_DAYS, diagnostics_journal, footer,
-                                read_turn_provenance)
+                                read_turn_provenance, record)
 
 MIND = "59733dfb61c64179a76447754278e401"
 OTHER_MIND = "0123456789abcdef0123456789abcdef"
@@ -201,6 +203,10 @@ class GatewayAttachmentNoticeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(notice, reply)
 
 
+
+def _record_many(state_db, mind, count):
+    for _ in range(count):
+        record(state_db, reply="concurrent", recorded=None, selected_card=None, mind=mind)
 class DiagnosticsJournalTests(unittest.TestCase):
     """``MercuryChat.record_provenance`` keeps the host record for operations only."""
 
@@ -256,6 +262,59 @@ class DiagnosticsJournalTests(unittest.TestCase):
         self.journal.mkdir()  # a directory where the journal file belongs
 
         self.assertIsNone(self.chat.record_provenance(REPLY))
+    def test_concurrent_processes_keep_every_record_when_pruning(self):
+        now = datetime.datetime.now(datetime.UTC)
+        stale = {"loggedAt": (now - datetime.timedelta(days=DIAGNOSTIC_RETENTION_DAYS + 2)).isoformat(),
+                 "detail": "stale"}
+        fresh = {"loggedAt": (now - datetime.timedelta(days=1)).isoformat(), "detail": "fresh"}
+        self.journal.parent.mkdir(parents=True)
+        self.journal.write_text("\n".join(json.dumps(item) for item in (stale, fresh)) + "\n",
+                                encoding="utf-8")
+        workers = [multiprocessing.get_context("fork").Process(
+            target=_record_many, args=(str(self.state_db), f"worker-{index}", 5))
+            for index in range(4)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=30)
+            self.assertEqual(worker.exitcode, 0)
+        entries = self._entries()
+        details = [item["detail"] for item in entries]
+        self.assertNotIn("stale", details)
+        self.assertIn("fresh", details)
+        self.assertEqual(len(entries), 21)  # fresh + 4 workers x 5
+        self.assertEqual({item.get("mind") for item in entries if item.get("mind")},
+                         {f"worker-{index}" for index in range(4)})
+
+    def test_damaged_lines_keep_valid_records_and_private_original(self):
+        now = datetime.datetime.now(datetime.UTC)
+        fresh = {"loggedAt": (now - datetime.timedelta(days=1)).isoformat(), "detail": "fresh"}
+        self.journal.parent.mkdir(parents=True)
+        damaged = (json.dumps(fresh) + '\n"detail": "secret"}\n\xff\nnull\n').encode("utf-8")
+        self.journal.write_bytes(damaged)
+        with self.assertLogs("mercury.provenance", level="WARNING") as logs:
+            self.assertIsNotNone(self.chat.record_provenance(REPLY))
+        self.assertNotIn("secret", "\n".join(logs.output))
+        backup, = self.journal.parent.glob("provenance.damaged-*")
+        self.assertEqual(backup.read_bytes(), damaged)
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        details = [item["detail"] for item in self._entries()]
+        self.assertIn("fresh", details)
+        self.assertEqual(len(details), 2)
+
+    def test_interrupted_prune_publication_preserves_existing_records(self):
+        now = datetime.datetime.now(datetime.UTC)
+        stale = {"loggedAt": (now - datetime.timedelta(days=DIAGNOSTIC_RETENTION_DAYS + 2)).isoformat(),
+                 "detail": "stale"}
+        fresh = {"loggedAt": (now - datetime.timedelta(days=1)).isoformat(), "detail": "fresh"}
+        self.journal.parent.mkdir(parents=True)
+        self.journal.write_text("\n".join(json.dumps(item) for item in (stale, fresh)) + "\n",
+                                encoding="utf-8")
+        before = self.journal.read_bytes()
+        with patch("mercury.provenance.os.replace", side_effect=OSError("disk full")):
+            self.assertIsNone(self.chat.record_provenance(REPLY))
+        self.assertEqual(self.journal.read_bytes(), before)
+        self.assertEqual(list(self.journal.parent.glob(".provenance-*")), [])
 
 
 if __name__ == "__main__":

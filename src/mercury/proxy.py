@@ -14,6 +14,7 @@ only an operational dispatch record and checks status on demand.
 """
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
@@ -37,6 +38,9 @@ from .history import format_jst, parse_timestamp
 from .settings import (SettingsError, cores_payload, operator_session, select_core,
                        storage_payload)
 from .skills import SkillError, SkillLibrary
+from .notifications import NotificationError, validate_event
+from .administration import (ADMIN_MAX_BODY, AdminError, SERVICE, admin_describe,
+                             admin_operation, admin_secret, notify_secret, validate_operation)
 
 HOME = Path.home()
 PERSONAL_ROOT = Path(os.environ.get("MERCURY_PERSONAL_ROOT", HOME / ".local/share/mercury/mycelium"))
@@ -118,6 +122,7 @@ UPSTREAM_BASE = os.environ.get("MERCURY_UPSTREAM_BASE", "https://openrouter.ai/a
 # The port this proxy listens on; a routed turn that resolves back to it is refused.
 PROXY_PORT = int(os.environ.get("MERCURY_PROXY_PORT", "8878"))
 MAX_BODY = 8 * 1024 * 1024
+NOTIFY_MAX_BODY = 8192
 MAX_CATALOG = 4 * 1024 * 1024
 MAX_TOOL_RESULT = 24_000
 MAX_LOOP = 8
@@ -2380,6 +2385,16 @@ def _sse_body(response):
         + "data: [DONE]\n\n"
 
 
+def _notify_secret():
+    """The shared secret for ``/notifications`` (see ``administration.notify_secret``).
+
+    Control Room sends it as ``X-Control-Room-Notify-Key``; nothing else on this path
+    authenticates, so an empty result disables delivery entirely (a 503, never a
+    silent accept).
+    """
+    return notify_secret()
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -2446,10 +2461,108 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(400 if "error" in result else 200, result)
 
+    def _notifications(self):
+        """``POST /notifications``: one strict health event behind a shared secret.
+
+        No browser session or loopback cookie travels on this path — Control Room's
+        notify transport carries only the ``X-Control-Room-Notify-Key`` header. The
+        event is validated before any byte reaches the gateway, and delivery runs
+        through the configured Discord bridge with no model call anywhere here.
+        """
+        secret = _notify_secret()
+        if not secret:
+            self._json(503, {"error": {"message": "Notification delivery is not configured.",
+                                       "type": "mercury_proxy_error"}})
+            return
+        presented = self.headers.get("X-Control-Room-Notify-Key", "").encode("utf-8")
+        if not hmac.compare_digest(presented, secret.encode("utf-8")):
+            self._json(401, {"error": {"message": "Not authorised to deliver notifications.",
+                                       "type": "mercury_proxy_error"}})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= NOTIFY_MAX_BODY:
+                raise ValueError()
+            event = json.loads(self.rfile.read(length).decode("utf-8"))
+            validate_event(event)
+        except NotificationError as error:
+            self._json(400, {"error": {"message": error.message or "Send one strict JSON event.",
+                                       "type": "mercury_proxy_error"}})
+            return
+        except (OSError, ValueError, RecursionError):
+            self._json(400, {"error": {"message": "Send one strict JSON event.",
+                                       "type": "mercury_proxy_error"}})
+            return
+        try:
+            from .bridges import request
+            result = request({"action": "notify", "event": event}, timeout=10)
+        except (OSError, ValueError):
+            self._json(503, {"error": {"message": "Mercury gateway unavailable. Check that it is running.",
+                                       "type": "mercury_proxy_error"}})
+            return
         if not isinstance(result, dict):
             self._json(502, {"error": {"message": "Notification delivery failed.",
                                        "type": "mercury_proxy_error"}})
             return
+
+        if result.get("ok"):
+            duplicate = bool(result.get("duplicate"))
+            self._json(200, {"delivered": not duplicate, "duplicate": duplicate})
+            return
+        status = result.get("status")
+        if type(status) is not int or not 400 <= status <= 599:
+            status = 502
+        message = result.get("message") or result.get("error") or "Notification delivery failed."
+        self._json(status, {"error": {"message": str(message), "type": "mercury_proxy_error"}})
+
+    def _admin_authorized(self):
+        """Verify the shared admin secret before any work. An empty configuration
+        disables the plane entirely (a 503, never a silent accept), exactly like
+        notification delivery.
+        """
+        secret = admin_secret()
+        if not secret:
+            self._json(503, {"error": {"message": "Backup administration is not configured.",
+                                       "type": "mercury_proxy_error"}})
+            return False
+        presented = self.headers.get("X-Control-Room-Admin-Key", "").encode("utf-8")
+        if not hmac.compare_digest(presented, secret.encode("utf-8")):
+            self._json(401, {"error": {"message": "Not authorised to administer backups.",
+                                       "type": "mercury_proxy_error"}})
+            return False
+        return True
+
+    def _admin_describe(self):
+        """``GET /admin/describe``: identity and the bound store; no side effects."""
+        if not self._admin_authorized():
+            return
+        self._json(200, admin_describe())
+
+    def _admin_operations(self):
+        """``POST /admin/operations``: one backup operation against this installation's store."""
+        if not self._admin_authorized():
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= ADMIN_MAX_BODY:
+                raise ValueError()
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            name, payload = validate_operation(body)
+        except AdminError as error:
+            self._json(error.status, {"error": {"message": error.message,
+                                                "type": "mercury_proxy_error"}})
+            return
+        except (OSError, ValueError, RecursionError):
+            self._json(400, {"error": {"message": "Send one strict JSON operation.",
+                                       "type": "mercury_proxy_error"}})
+            return
+        try:
+            result = admin_operation(name, payload)
+        except AdminError as error:
+            self._json(error.status, {"error": {"message": error.message,
+                                                "type": "mercury_proxy_error"}})
+            return
+        self._json(200, {"service": SERVICE, "result": result})
 
     def do_GET(self):
         if self.path == "/settings/bridges":
@@ -2482,6 +2595,8 @@ class Handler(BaseHTTPRequestHandler):
             # Read-only: the projection carries its own state, so an unreachable
             # Control Room answers with the reason rather than a proxy error.
             self._json(200, storage_payload())
+        elif self.path.rstrip("/") == "/admin/describe":
+            return self._admin_describe()
         elif self.path.rstrip("/") in ("", "/health"):
             self._json(200, {"status": "ok"})
         else:
@@ -2513,6 +2628,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(200, result)
             return
+        if self.path.rstrip("/") == "/notifications":
+            return self._notifications()
+        if self.path.rstrip("/") == "/admin/operations":
+            return self._admin_operations()
         if self.path.rstrip("/") not in ("/v1/chat/completions", "/chat/completions"):
             self._json(404, {"error": "Not found."})
             return

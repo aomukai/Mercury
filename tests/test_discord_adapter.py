@@ -335,6 +335,20 @@ class AuthorizationTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class OnMessageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_busy_controls_bypass_the_message_queue(self):
+        adapter = DiscordAdapter(allowed_users=["7"])
+        adapter.handle_message = AsyncMock()
+        adapter.send = AsyncMock()
+        with patch.object(adapter, "_turn_is_running", return_value=True), patch(
+                "mercury.gateway.dispatch_mercury_input", return_value="OK") as dispatch:
+            for command in ("/status", "/cancel"):
+                msg = message(author_id=7)
+                msg.content = command
+                await adapter._on_message(msg)
+                self.assertEqual(dispatch.await_args.args[1].text, command)
+            adapter.handle_message.assert_not_awaited()
+            self.assertEqual(adapter.send.await_count, 2)
+
     async def test_cancel_defers_then_dispatches_only_for_authorized_user(self):
         adapter = DiscordAdapter(allowed_users=["7"])
         msg = message(author_id=7, channel_type=11)

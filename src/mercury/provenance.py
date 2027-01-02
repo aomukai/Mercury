@@ -17,11 +17,14 @@ Journal entries are pruned once older than ``DIAGNOSTIC_RETENTION_DAYS``.
 from __future__ import annotations
 
 import datetime
+import fcntl
 import json
 import logging
+import os
 import re
 import sqlite3
-from contextlib import closing
+import tempfile
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -119,14 +122,66 @@ def diagnostics_journal(state_db):
     return Path(state_db).expanduser().parent / "diagnostics" / "provenance.jsonl"
 
 
-def _aged_out(line, now):
-    """True when ``line`` has left the retention window (or is not one of our entries)."""
+@contextmanager
+def _locked_journal(path):
+    """Hold an exclusive advisory flock on ``provenance.lock``.
+
+    ``record`` is read-modify-write when it prunes and appends otherwise;
+    without this, a writer reading the journal while another replaces it can
+    publish a stale view and lose the other writer's entry. A separate lock
+    file (not the journal) keeps the lock held across the read and write.
+    """
+    with (path.with_name(path.name + ".lock")).open("a+", encoding="utf-8") as lock:
+        os.fchmod(lock.fileno(), 0o600)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _write_atomically(path, lines):
+    """Publish ``lines`` as the journal; a failed write leaves the old file intact."""
+    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=".provenance-", delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            for line in lines:
+                stream.write(line + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _backup_damaged(path, raw):
+    """Preserve the exact damaged bytes in a unique private backup; return its name."""
+    with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, prefix="provenance.damaged-",
+                                     delete=False) as backup:
+        backup.write(raw)
+        backup.flush()
+        os.fsync(backup.fileno())
+    return Path(backup.name).name
+
+
+def _logged_at(line):
+    """The ``loggedAt`` of a journal line, or ``None`` when it is not one of ours."""
     try:
         logged = datetime.datetime.fromisoformat(json.loads(line)["loggedAt"])
     except (ValueError, KeyError, TypeError):
-        return True  # a truncated or foreign line is not a record whose age we can trust
+        return None
     if logged.tzinfo is None:
         logged = logged.replace(tzinfo=datetime.UTC)
+    return logged
+
+
+def _aged_out(line, now):
+    """True when ``line`` has left the retention window (or is not one of our entries)."""
+    logged = _logged_at(line)
+    if logged is None:
+        return True  # a truncated or foreign line is not a record whose age we can trust
     return logged < now - datetime.timedelta(days=DIAGNOSTIC_RETENTION_DAYS)
 
 
@@ -151,18 +206,35 @@ def record(state_db, *, reply, recorded, selected_card, mind=None):
     path = diagnostics_journal(state_db)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        # Entries are appended in time order, so only the head can have aged out; an aged head
-        # makes this the write that rewrites the journal without it.
-        now = datetime.datetime.fromisoformat(entry["loggedAt"])
-        existing = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
-        if existing and _aged_out(existing[0], now):
-            kept = [item for item in existing if not _aged_out(item, now)]
-            staging = path.parent / (path.name + ".tmp")
-            staging.write_text("\n".join(kept + [line]) + "\n", encoding="utf-8")
-            staging.replace(path)
-        else:
-            with path.open("a", encoding="utf-8") as journal:
-                journal.write(line + "\n")
+        with _locked_journal(path):
+            now = datetime.datetime.fromisoformat(entry["loggedAt"])
+            raw = path.read_bytes() if path.is_file() else b""
+            existing = []
+            damaged = 0
+            for raw_line in raw.splitlines():
+                if not raw_line.strip():
+                    continue
+                try:
+                    line_text = raw_line.decode("utf-8")
+                except UnicodeDecodeError:
+                    damaged += 1
+                    continue
+                existing.append(line_text)
+                if _logged_at(line_text) is None:
+                    damaged += 1
+            # Any stale or damaged line triggers a rewrite that filters every entry.
+            if damaged or any(_aged_out(item, now) for item in existing):
+                if damaged:
+                    backup_name = _backup_damaged(path, raw)
+                    logger.warning("Isolated %d damaged provenance journal line(s). Original saved in %s",
+                                   damaged, backup_name)
+                kept = [item for item in existing if not _aged_out(item, now)]
+                _write_atomically(path, kept + [line])
+            else:
+                with path.open("a", encoding="utf-8") as journal:
+                    journal.write(line + "\n")
+                    journal.flush()
+                    os.fsync(journal.fileno())
     except (OSError, ValueError) as error:
         logger.warning("Mercury provenance journal write failed: %s", error)
         return None

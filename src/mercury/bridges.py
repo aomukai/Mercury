@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 
 from .cores import load_core_config
+from .notifications import NotificationError, NotificationStore, deliver_event
 from .platforms import build_adapter, supported_platforms
 
 FIELDS = {
@@ -135,6 +136,7 @@ class Bridges:
         self.lock = asyncio.Lock()
         self._discord_retry = None
         self.errors = {}
+        self._notifications_store = None
         legacy_token = os.environ.pop("DISCORD_BOT_TOKEN", "")
         if self.path.exists():
             self.path.chmod(0o600)
@@ -290,6 +292,8 @@ class Bridges:
             body = json.loads(await asyncio.wait_for(reader.readline(), 5))
             if body.get("action") in ("mcp_list", "mcp_call"):
                 result = await self.mcp.handle(body)
+            elif body.get("action") == "notify":
+                result = await self._notify(body)
             else:
                 result = await self.change(body)
         except Refused as error:
@@ -299,6 +303,25 @@ class Bridges:
         writer.write(json.dumps(result).encode() + b"\n")
         await writer.drain()
         writer.close()
+
+    async def _notify(self, body):
+        """Deliver one validated health event through the configured Discord channel.
+
+        The proxy validates the strict schema before forwarding; the delivery store is
+        created lazily so a gateway that never notifies never touches the disk, and a
+        refusal keeps its own status for the proxy to forward verbatim.
+        """
+        try:
+            async with self.lock:
+                if self._notifications_store is None:
+                    self._notifications_store = NotificationStore(self.root / "notifications.json")
+                result = await deliver_event(self.host, self.entries,
+                                             self._notifications_store, body.get("event"))
+            return {"ok": True, "duplicate": bool(result.get("duplicate"))}
+        except NotificationError as error:
+            return {"ok": False, "status": error.status, "message": error.message}
+        except Exception:
+            return {"ok": False, "status": 500, "message": "Notification delivery failed."}
 
     async def start(self):
         await asyncio.gather(*(self.apply(p) for p in self.entries))

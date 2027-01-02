@@ -237,3 +237,36 @@ starters and launches `mercury.native_worker` over stdio. It has the proxy's
 worker read and dispatch capabilities, including steering and cancellation.
 Enable it only for a mind trusted to exercise those capabilities. The public
 Mercury MCP permissions do not manage this private native chat connection.
+
+### Optional local CodeGraph
+
+Install `@colbymchenry/codegraph` (tested with 1.6.7). In each trusted checkout run
+`CODEGRAPH_TELEMETRY=0 codegraph init --local-only -y`. Keep the index local.
+Create `~/.config/codegraph-local/projects.json` under the host account, with an
+absolute executable path and explicit repository roots. Use the standalone binary
+if Node isn't on the service PATH.
+
+```json
+{"command":"/absolute/path/to/codegraph","projects":{"example":"/absolute/path/to/checkout"}}
+```
+
+Control Room offers CodeGraph in new native ACP IDE sessions matching a listed
+root. Pi receives it through its isolated MCP settings. Mercury's trusted native
+worker offers `codegraph` with project, action (query, callers, callees) and symbol.
+Only list projects this worker may inspect. Remove a project and start fresh
+sessions to withdraw access. Run `CODEGRAPH_TELEMETRY=0 codegraph sync` after
+changes made outside a watched session. Verify results against source.
+
+### Health-check notifications
+
+Control Room delivers Hygieia health events through the proxy's `POST /notifications`
+endpoint. Authentication is a shared secret header (`X-Control-Room-Notify-Key`),
+resolved from `CONTROL_ROOM_MERCURY_NOTIFY_SECRET`, then `MERCURY_NOTIFY_SECRET`, then
+the identity config's `notify_secret`; a value reused for the admin secret disables
+both planes. Unset answers 503, a wrong key 401. The body is one strict JSON
+event (`eventId`, `type`, `severity`, `reportId`, `complete`); anything else is
+refused with 400. Each event renders a fixed per-severity template — never the
+producer's text — and goes to the gateway's configured chat channel through the bridges,
+with no model call. Delivery is deduplicated durably by event id (`notifications.json`,
+newest 512 kept) before sending; a failed send is not recorded, so Control Room's
+bounded retry can still deliver later.

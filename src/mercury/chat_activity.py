@@ -70,6 +70,8 @@ def _line(packet):
         return None
     if not isinstance(name, str) or not isinstance(label, str):
         return None
+    if name == "publicCommentary" and label.strip():
+        return name, label
     if name in _LABELS:
         return name, _LABELS[name]
     if name in _SKILLS or name in _WEB:
@@ -87,16 +89,22 @@ async def run(send, publish, initial=""):
     ready = asyncio.Event()
     seen_web = 0
     listener = None
+    pending = []
+    posted = []
 
     def receive():
         nonlocal text, seen_web
         while True:
             try:
-                event = _line(listener.recv(4096))
+                event = _line(listener.recv(16384))
             except BlockingIOError:
                 return
             if event:
                 name, line = event
+                if name == "publicCommentary":
+                    pending.append(line)
+                    ready.set()
+                    continue
                 seen_web += name in _WEB
                 text = activity.compact(activity.append_line(text, line))
                 ready.set()
@@ -128,6 +136,12 @@ async def run(send, publish, initial=""):
                     finished = job.done()
                     if finished:
                         receive()  # Drain packets queued just before the HTTP response.
+                    while pending:
+                        line = pending.pop(0)
+                        if finished:
+                            continue  # The complete reply will carry this update.
+                        if await publish(line, ""):
+                            posted.append(line)
                     if text != last:
                         last = text
                         message_id = await publish(last, message_id)
@@ -156,4 +170,6 @@ async def run(send, publish, initial=""):
             updated = activity.append_line(updated, line)
     if updated != text:
         await publish(updated, message_id)
+    if posted:
+        result = dict(result, _postedCommentary=posted)
     return result

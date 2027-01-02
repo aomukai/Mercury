@@ -18,3 +18,18 @@ class NativeWorkerTest(unittest.TestCase):
                            ("lantern_worker_start", {"_origin_question": "override"})]:
             with self.assertRaises(ValueError):
                 worker.invoke(turn, name, args)
+
+
+class GraphTest(unittest.TestCase):
+    def test_scope_and_arguments(self):
+        from mercury import codegraph_local as graph
+        with patch.object(graph, "configured", return_value=("/bin/true", {"test": "/tmp"})), \
+                patch.object(graph.subprocess, "run") as run:
+            for args in (("elsewhere", "query", "x"), ("test", "index", "x"),
+                         ("test", "query", "--path")):
+                with self.assertRaises(ValueError):
+                    graph.lookup(*args)
+            run.assert_not_called()
+            run.return_value.stdout = "ok"
+            self.assertEqual(graph.lookup("test", "callers", "sample"), "ok")
+            self.assertEqual(run.call_args.args[0][-1], "sample")
