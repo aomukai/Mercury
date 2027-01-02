@@ -67,7 +67,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "cores_list",
-            "description": "List Control Room configured core cards available for conversation, local agentic mode and worker delegation, plus Mercury's explicit selections. Do not use this to switch cores automatically.",
+            "description": "List Control Room configured core cards available for conversation, local tasks and worker delegation, plus Mercury's explicit selections. Do not use this to switch cores automatically.",
             "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
         },
     },
@@ -236,7 +236,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "request_local_task",
-            "description": "Enter Mercury's own agentic mode for a task the user has explicitly commissioned on the Mercury host: switching to your own agentic mode, running commands or inspecting the Mercury gateway, host or services yourself, or a local maintenance task in Mercury's disposable local workspace. Give the objective the user asked for; the host records the originating question and fills any scope or completion criteria you leave out. The host validates and transitions after this chat turn; this executes nothing by itself.",
+            "description": "Request an independent local task explicitly commissioned by the user in Mercury’s authorized workspace. Give the objective the user asked for; the host records the originating question and fills any scope or completion criteria you leave out. The host validates the request after this chat turn; this executes nothing by itself.",
             "parameters": {
                 "type": "object",
                 "properties": {

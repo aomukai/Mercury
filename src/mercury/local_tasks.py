@@ -1,11 +1,8 @@
-"""Host-owned durable local-task state and Control Room native-runtime runner.
+"""Local task submission, delivery and recovery.
 
-Mercury's ordinary chat is fresh-turn Control Room simple-chat. A local task is
-an explicit exception: a validated request transitions the thread through
-STARTING_LOCAL_TASK -> LOCAL_TASK_ACTIVE -> FINALIZING_LOCAL_TASK -> CHAT.
-The personal Control Room native route owns execution, ripcord/rollover,
-steering and its own Mycelium capture. This module owns the durable host state,
-Discord message queue, on-demand status, cancellation and finalization.
+Control Room owns every new task and its continuations. Mercury stores delivery
+subscriptions and a per-sender selection. The caller-owned watcher remains for
+tasks accepted by earlier gateways until those specific chains settle.
 """
 from __future__ import annotations
 
@@ -252,7 +249,7 @@ class LocalStore:
 
     def create_task(self, *, thread_key, objective, agreed_scope, completion_criteria,
                     originating_conversation_id, authorization_reference, workspace_id, runtime_id,
-                    core_id=None, core_snapshot=None):
+                    core_id=None, core_snapshot=None, shared=False):
         task_id = uuid4().hex
         now = _now()
         with self.lock, self._db() as db:
@@ -261,7 +258,7 @@ class LocalStore:
                 "SELECT task_id FROM local_tasks WHERE thread_key=? AND state IN (?,?,?) LIMIT 1",
                 (thread_key, *ACTIVE_STATES),
             ).fetchone()
-            if active:
+            if active and not shared:
                 db.rollback()
                 raise RuntimeError("An active local task already owns this conversation.")
             db.execute(
@@ -269,7 +266,7 @@ class LocalStore:
                 "originating_conversation_id,authorization_reference,workspace_id,runtime_id,core_id,"
                 "core_snapshot,created_at,updated_at) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (task_id, thread_key, "STARTING_LOCAL_TASK", objective, agreed_scope, completion_criteria,
+                (task_id, thread_key, "HOST_SUBMIT" if shared else "STARTING_LOCAL_TASK", objective, agreed_scope, completion_criteria,
                  originating_conversation_id, authorization_reference, workspace_id, runtime_id, core_id,
                  core_snapshot, now, now),
             )
@@ -299,6 +296,11 @@ class LocalStore:
                 "SELECT * FROM local_tasks WHERE thread_key=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 (thread_key,)).fetchone()
         return dict(row) if row else None
+
+    def subscriptions(self):
+        with self._db() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT * FROM local_tasks WHERE state IN ('HOST_NOTIFY','HOST_SUBMIT')")]
 
     def list_active(self):
         with self._db() as db:
@@ -626,6 +628,7 @@ class MercuryTaskService:
         self.client = client or ControlRoomClient(self.config["personal_root"], port=self.config["personal_port"])
         self.cores = cores or CoreDirectory(config=self.config, personal=self.client)
         self.watchers = {}
+        self.focus = {}
         self._activity_locks = WeakValueDictionary()
         self._mind_cache = {}
 
@@ -660,8 +663,8 @@ class MercuryTaskService:
             return self.cores.resolve_selected("local")
         except ControlRoomError as error:
             if error.status == 503:
-                raise ControlRoomError(503, "Personal Control Room is unavailable; local agentic mode cannot start. Mercury chat is temporarily unavailable until the personal instance is restored. (" + str(error) + ")") from None
-            raise ValueError(f"Local agentic mode needs an explicit local core selection: {error}")
+                raise ControlRoomError(503, "Personal Control Room is unavailable; local tasks cannot start. Mercury chat is temporarily unavailable until the personal instance is restored. (" + str(error) + ")") from None
+            raise ValueError(f"Local work needs an explicit local core selection: {error}")
 
     def _host_key(self):
         """The personal Control Room this service talks to, as the capability cache key."""
@@ -773,7 +776,7 @@ class MercuryTaskService:
         auth = request.get("authorization_reference") or (
             f"{getattr(source, 'platform', 'local')} message {getattr(source, 'message_id', '') or ''} by {source.user_id} in {source.chat_id}")
         task = self.store.create_task(
-            thread_key=thread_key, objective=objective, agreed_scope=scope,
+            shared=True, thread_key=thread_key, objective=objective, agreed_scope=scope,
             completion_criteria=criteria, originating_conversation_id=originating_conversation_id,
             authorization_reference=auth, workspace_id=self.config["local_workspace_id"],
             runtime_id=card.get("runtimeId") or card.get("cli") or "", core_id=card["id"],
@@ -792,9 +795,8 @@ class MercuryTaskService:
             "End your final reply with labelled lines exactly: "
             "Outcome: ... / Verified: ... / Outstanding: ... (write none if nothing remains)."
         )
-        if self._host_continuation() is None:
-            await asyncio.to_thread(self._learn_host_continuation)
-        body = self._native_start_body(task, question)
+        body = dict(workspaceId=task["workspace_id"], presetId=card["id"],
+                    question=question, rollover=True, continuationOwner="host", **core_fields)
         try:
             response = await asyncio.to_thread(
                 self.client.request, "POST", self._native_path(scope_id, "start"), body, timeout=60)
@@ -802,12 +804,13 @@ class MercuryTaskService:
             self.store.update(task["task_id"], state="CHAT", final_status="failed",
                               error=str(error), outcome=f"Local task could not start: {error}",
                               finished_at=_now(), completion_sent=1)
-            self.store.consume_request(request["id"], thread_key)
+            if "id" in request:
+                self.store.consume_request(request["id"], thread_key)
             raise
-        self._note_host_contract(response)
-        self.store.consume_request(request["id"], thread_key)
+        if "id" in request:
+            self.store.consume_request(request["id"], thread_key)
         self.store.update(
-            task["task_id"], state="LOCAL_TASK_ACTIVE",
+            task["task_id"], state="HOST_NOTIFY",
             task_conversation_id=response.get("conversationId"),
             session_id=response.get("sessionId"), turn_id=response.get("turnId"),
         )
@@ -820,11 +823,74 @@ class MercuryTaskService:
         current = self.watchers.get(task_id)
         if current is not None and not current.done():
             return current
-        task = asyncio.create_task(self._watch(runner, source, task_id),
+        row = self.store.get_task(task_id)
+        watch = self._observe if row and row["state"] == "HOST_NOTIFY" else self._watch
+        task = asyncio.create_task(watch(runner, source, task_id),
                                    name=f"mercury-local-task-{task_id[:8]}")
         self.watchers[task_id] = task
         task.add_done_callback(lambda _task: self.watchers.pop(task_id, None))
         return task
+
+    async def _observe(self, runner, source, task_id):
+        """Follow host-owned turns for notifications only, including after restart."""
+        from .task_focus import public_text
+        while True:
+            await asyncio.sleep(3)
+            task = self.store.get_task(task_id)
+            if not task or task["state"] != "HOST_NOTIFY":
+                return
+            chat, turn = task["task_conversation_id"], task["turn_id"]
+            try:
+                scope = await self._mind_scope()
+                feed = await asyncio.to_thread(self.client.active_tasks, scope)
+                active = next((t for t in feed["tasks"] if t["turnId"] == turn), None)
+                if active and active["live"] and not active.get("decisionId"):
+                    if "approval" in active["states"] and not task.get("approval_notified"):
+                        if await self._send(runner, source, f"Task {chat[:8]} needs approval in Control Room."):
+                            self.store.update(task_id, approval_notified=1)
+                    elif "approval" not in active["states"] and task.get("approval_notified"):
+                        self.store.update(task_id, approval_notified=0)
+                    continue
+                row = await asyncio.to_thread(self.client.turn, scope, chat, turn)
+            except (ControlRoomError, OSError):
+                continue
+            if not row:
+                continue
+            chain = row.get("continuation") or {}
+            if chain.get("sessionId"):
+                if self.focus.get(task["thread_key"]) == (scope, chat, turn):
+                    self.focus[task["thread_key"]] = (scope, chat, chain["sessionId"])
+                self.store.update(task_id, turn_id=chain["sessionId"], session_id=chain["sessionId"],
+                                  checkpoint_turn_id=None, approval_notified=0)
+                continue
+            decision = row.get("pendingDecision")
+            if decision:
+                if task.get("checkpoint_turn_id") != turn:
+                    question = public_text(decision["question"])
+                    if await self._send(runner, source, f"Task {chat[:8]} is waiting. /join {chat[:8]} to answer.\n{question}"):
+                        self.store.update(task_id, checkpoint_turn_id=turn)
+                continue
+            if row.get("terminal") is False or row["state"] == "running" or chain.get("state") in (
+                    "pending", "starting", "waiting", "awaiting_decision"):
+                continue
+            status = {"complete": "completed", "canceled": "cancelled"}.get(row["state"], row["state"])
+            if chain.get("state") == "failed":
+                status = "failed"
+            detail = public_text(chain.get("message") or row.get("error") or row.get("answer"))
+            if "[MYCELIUM_CHECKPOINT]" in (row.get("answer") or "") and status == "completed":
+                status, detail = "failed", "The host could not continue the checkpoint."
+            if self.focus.get(task["thread_key"]) == (scope, chat, turn):
+                self.focus.pop(task["thread_key"], None)
+            delivered = await self._send(runner, source, f"Task {chat[:8]} {status}. {detail[:1450]}")
+            if not delivered:
+                with self.store._db() as db:
+                    db.execute("UPDATE local_tasks SET completion_attempts=completion_attempts+1 WHERE task_id=?",
+                               (task_id,))
+                if task["completion_attempts"] + 1 < COMPLETION_MAX_ATTEMPTS:
+                    continue
+            self.store.update(task_id, state="CHAT", final_status=status, outcome=detail,
+                              completion_sent=int(delivered), finished_at=_now())
+            return
 
     async def _send(self, runner, source, text, *, reply_to=None, metadata=None):
         """Send one local-task notice and report whether the adapter confirmed it.
@@ -1241,7 +1307,7 @@ class MercuryTaskService:
     async def status_text(self, runner, source, thread_key):
         task = self.store.active_task(thread_key)
         if task is None:
-            return "Chat mode — no active local task."
+            return "No task selected. Use /tasks to see active work."
         task = await self.refresh(runner, source, task)
         state = task.get("state")
         if state == "CHAT":

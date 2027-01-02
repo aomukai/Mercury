@@ -140,7 +140,7 @@ class FakeClient:
             return {"status": "requested"}
         if path.endswith("/cancel"):
             return {"status": "cancelling"}
-        if path.endswith("/decide"):
+        if path.endswith(("/decide", "/answer")):
             return {"status": "running"}
         if "/events?after=" in path:
             return self.events
@@ -336,7 +336,7 @@ class ServiceUnitTests(unittest.IsolatedAsyncioTestCase):
         source = SimpleNamespace(platform="discord", chat_id="c", thread_id=None,
                                  user_id="u", message_id="m")
         task = await service.start_requested_task(None, source, "discord|c||u", request, "conv-chat")
-        self.assertEqual(task["state"], "LOCAL_TASK_ACTIVE")
+        self.assertEqual(task["state"], "HOST_NOTIFY")
         self.assertEqual(task["session_id"], "session-1")
         self.assertEqual(task["task_conversation_id"], "conv-native-1")
         self.assertEqual(task["originating_conversation_id"], "conv-chat")
@@ -344,6 +344,10 @@ class ServiceUnitTests(unittest.IsolatedAsyncioTestCase):
         start_call = next(call for call in client.calls if call[1].endswith("/native/start"))
         self.assertEqual(start_call[2].get("presetId"), "local-card-1")
         self.assertNotIn("runtimeId", start_call[2])
+        self.assertEqual(start_call[2]["continuationOwner"], "host")
+        self.assertIsNone(service.store.active_task("discord|c||u"))
+        # A caller-owned task accepted before the upgrade retains its fallback.
+        service.store.update(task["task_id"], state="LOCAL_TASK_ACTIVE")
         client.steer_error = ControlRoomError(400, "This runtime does not support mid-turn steering.")
         result = await service.steer(None, source, "discord|c||u", "be brief")
         self.assertIn("queued that instruction", result)
@@ -513,7 +517,7 @@ class GatewayCommandUnitTests(unittest.IsolatedAsyncioTestCase):
                                 media_filenames=[], message_id="m")
         with patch("mercury.gateway.MercuryChat") as chat:
             reply = await handle_mercury_inbound(runner, event, self.source(), False)
-        self.assertIn("Chat mode", reply)
+        self.assertIn("No task selected", reply)
         chat.assert_not_called()
 
     async def test_active_task_queues_ordinary_messages_and_answers_commands(self):

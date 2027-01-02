@@ -3,7 +3,7 @@
 When MERCURY_CHAT_ENABLED=1, Discord turns are routed here before Hermes'
 native session, prompt, memory, persona and compression machinery. Ordinary
 chat uses Control Room simple-chat; an explicit validated local task uses the
-personal Control Room native runtime and Mercury's durable host state machine.
+personal Control Room task registry. The gateway only selects tasks and delivers replies.
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import logging
 import os
 from pathlib import Path
 
-from . import activity, chat_activity, terminal_outcome
+from . import activity, chat_activity, task_focus, terminal_outcome
 from .control_room import ControlRoomClient, ControlRoomError
 from .cores import CoreDirectory, format_cores, load_core_config
 from .history import ArchiveError
@@ -82,7 +82,7 @@ class QueuedInput:
     """One durable queue row rebuilt as an inbound event for the shared dispatcher.
 
     A queued message is dispatched by the same dispatcher a live one is — the dispatcher decides
-    the mode and runs the input through the one lifecycle — so it needs the event shape the
+    where to deliver the input — so it needs the event shape the
     dispatcher reads: the text, the durable identity of the row it came from, and the attachments
     already parsed and stored by the row (``files_json``), not file paths. ``_mercury_queue_id``
     carries that identity so the dispatcher records no second in-flight row for it and the row is
@@ -233,6 +233,14 @@ async def _replay_queued_input(runner):
     service = _task_service(runner)
     for _ in range(QUEUE_REPLAY_ATTEMPTS):
         unresolved = False
+        for row in getattr(service.store, "subscriptions", lambda: [])():
+            source = _source_for_thread_key(row["thread_key"])
+            if runner._delivery_adapter_for(source) is None:
+                unresolved = True
+            elif row["state"] == "HOST_NOTIFY":
+                service.ensure_watcher(runner, source, row["task_id"])
+            elif await service._send(runner, source, "Task submission was interrupted. Check /tasks before retrying."):
+                service.store.update(row["task_id"], state="CHAT", final_status="interrupted")
         thread_keys = set(service.store.queued_thread_keys())
         thread_keys.update(task["thread_key"] for task in service.store.list_active())
         for thread_key in sorted(thread_keys):
@@ -601,6 +609,9 @@ async def dispatch_mercury_input(runner, event, source, inflight, service=None):
     task = service.store.active_task(thread_key)
     text = str(event.text or "")
     command, args = _parse_command(text)
+    result = await task_focus.focused_input(service, runner, source, thread_key, event, command, args)
+    if result is not None:
+        return result
 
     if task is not None:
         return await _local_task_command(
@@ -668,7 +679,7 @@ async def _chat_command(runner, event, source, command, args):
         # P5: the completion notice is one sentence and points here; the last task's full report is
         # read back from the row it settled in, so the pointer is never a broken promise.
         report = _task_service(runner).last_report_text(_thread_key(source))
-        return ("Chat mode — no active local task." + (("\n\n" + report) if report else "")
+        return ("No task selected. Use /tasks to see active work." + (("\n\n" + report) if report else "")
                 + (("\n" + review) if review else "")
                 + "\n\n" + dispatch_status_text())
     if command in ("settings", "options"):
@@ -726,6 +737,8 @@ async def handle_mercury_event(runner, event, source, *, skill=None):
             initial=lines,
         )
         reply = str(result.get("reply") or "")
+        if "[MYCELIUM_CHECKPOINT]" in reply:
+            return "The host stopped before a final reply. Check the task in Control Room."
         # The host records this exact answer text, and the provenance lookup matches on it,
         # so keep it before Mercury's own notes are appended to what the user receives.
         host_answer = reply
@@ -764,10 +777,7 @@ async def handle_mercury_event(runner, event, source, *, skill=None):
                 service.store.consume_request(pending["id"], thread_key)
                 reply += f"\n\n*(I couldn't start a local task: {error})*"
             else:
-                # The transition is routine; the task's own activity and completion notices reach
-                # the operator. Only its start goes to the log.
-                logger.info("Mercury switched to local agentic mode — objective: %s",
-                            task["objective"])
+                reply += "\n\n" + task_focus.started(task)
     except Exception:
         logger.exception("Mercury local-task request handling failed after chat turn")
     reply = await _notify_turn_claim(runner, reply, text, thread_key, source, result)

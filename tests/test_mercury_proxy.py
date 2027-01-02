@@ -525,7 +525,7 @@ class WorkerStartFlowTest(_ProxyStackTestCase):
         names = [t["function"]["name"] for t in first["tools"]]
         self.assertIn("lantern_worker_start", names)
         self.assertIn("recall_memories", names)
-        self.assertIn("Mercury conversational tools", first["messages"][0]["content"])
+        self.assertIn(proxy.MERCURY_PROMPT, first["messages"][0]["content"])
         started = self.worker.starts[0]
         self.assertEqual(started["workspaceId"], WORKSPACE)
         self.assertEqual(started["presetId"], "worker-core")
@@ -863,7 +863,7 @@ class LocalTaskCommissionTest(_ProxyStackTestCase):
         self.assertNotIn("worker_activity", prompt)
         description = next(t for t in proxy.TOOLS
                            if t["function"]["name"] == "request_local_task")["function"]["description"]
-        self.assertIn("agentic mode", description)
+        self.assertIn("independent local task", description)
         self.assertIn("fills any scope or completion criteria you leave out", description)
         # Listing cores is not the switch, and the result says so.
         self.assertIn("call request_local_task", proxy.cores_list().get("note", ""))

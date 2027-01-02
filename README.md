@@ -87,6 +87,22 @@ Open the paired personal dashboard (default http://127.0.0.1:8877/) and choose
 **Control-Room connection**, choose the chat and agentic cores. The same selectors
 return to the workbench and IDE when you leave Options.
 
+### Working with Vesta
+
+Send a message to chat. Control Room keeps tasks independent of chat and of
+each other. Use **Active Tasks** in the IDE or type these messages in Discord
+in your authorized local workspace.
+
+- `/task <objective>` starts work and leaves you in chat.
+- `/tasks` shows active work and IDs. `/join <id>` directs your messages to that
+  task, including replies to pending questions. Selection is per sender and channel.
+- `/status`, `/steer <text>`, `/ripcord` and `/cancel` act on the selected task.
+- `/chat` leaves the task running. After a gateway restart, use `/tasks` to rejoin.
+
+Control Room enforces workspace access and concurrency limits. Check the IDE
+for approvals, interrupted tasks and saved history. A task started in Discord
+also sends its result back to the original channel.
+
 ### Communications
 
 1. Choose **Add** for the desired platform and follow its setup guide. Use a

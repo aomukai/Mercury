@@ -94,7 +94,7 @@ class ProxyLoopTests(unittest.TestCase):
             ], "tools": [{"type": "function", "function": {"name": "recall_memories", "parameters": {"type": "object", "properties": {}}}}]})
         self.assertEqual(result["choices"][0]["message"]["content"], "final answer")
         self.assertEqual(len(requests), 2)
-        self.assertIn("Mercury conversational tools", requests[0]["messages"][0]["content"])
+        self.assertIn(proxy.MERCURY_PROMPT, requests[0]["messages"][0]["content"])
         self.assertTrue(any(t["function"]["name"] == "skills_list" for t in requests[0]["tools"]))
         self.assertEqual(requests[1]["messages"][-1]["role"], "tool")
         self.assertEqual(requests[1]["messages"][-1]["content"], '{"count": 1}')

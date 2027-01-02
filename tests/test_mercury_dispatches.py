@@ -447,7 +447,7 @@ class AuxiliaryGuardTests(unittest.TestCase):
         self.assertIn("lantern_worker_status", names)
         self.assertIn("lantern_worker_result", names)
         self.assertIn("lantern_worker_dispatches", names)
-        self.assertIn("Mercury conversational tools are available", seen["messages"][0]["content"])
+        self.assertIn(proxy.MERCURY_PROMPT, seen["messages"][0]["content"])
 
     def test_auxiliary_completions_still_pass_through_untouched(self):
         summary = self._capture({
@@ -457,7 +457,7 @@ class AuxiliaryGuardTests(unittest.TestCase):
                          {"role": "user", "content": "user: hi"}],
         })
         self.assertNotIn("tools", summary)
-        self.assertNotIn("Mercury conversational tools", summary["messages"][0]["content"])
+        self.assertNotIn(proxy.MERCURY_PROMPT, summary["messages"][0]["content"])
 
         writer = self._capture({
             "model": "m",
@@ -551,7 +551,7 @@ class StatusCommandTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(proxy.WORKER, "request",
                           side_effect=AssertionError("/status must not touch a worker")):
             reply = await handle_mercury_inbound(runner, self.status_event(), self.source(), False)
-        self.assertIn("Chat mode", reply)
+        self.assertIn("No task selected", reply)
         self.assertIn("Delegated tasks", reply)
         self.assertIn(dispatch_id, reply)
         self.assertIn("lantern_worker_result", reply)
